@@ -13,7 +13,17 @@ import ast
 import json
 import google.generativeai as genai
 
-def generate_gemini_fitness_suggestions(user_id: str, mongo_client, meal_type: str, cuisine_preference: str, min_cals: float, max_cals: float, food_choices_history: list) -> list:
+# Import FoodAgent for accessing user patterns
+try:
+    from agentic_intelligence import FoodAgent
+except ImportError:
+    # Define a mock class/function if agentic_intelligence is unavailable (shouldn't happen here)
+    class FoodAgent:
+        def __init__(self, *args, **kwargs): pass
+        def get_user_patterns(self): return {'patterns': {}, 'insights': []}
+
+
+def generate_gemini_fitness_suggestions(user_id: str, mongo_client, meal_type: str, cuisine_preference: str, min_cals: float, max_cals: float, food_choices_history: list, user_patterns: Dict) -> list:
     """
     Use Gemini to generate meal suggestions conditioned on cuisine, meal type, calorie band and user history.
     Returns a list of {dish, estimated_cals, focus} dicts.
@@ -26,6 +36,18 @@ def generate_gemini_fitness_suggestions(user_id: str, mongo_client, meal_type: s
     recent_history_text = "\n".join(recent_history_lines) if recent_history_lines else "None"
 
     cuisine_text = cuisine_preference if cuisine_preference and cuisine_preference != "Any" else "Any/Generic"
+    
+    # --- NEW: Extract Preferred Ingredients/Flavors ---
+    # Only use ingredients with high average rating and enough data points (e.g., >= 3)
+    preferred_ingredients = [ing for ing, data in user_patterns.get('ingredient_preferences', {}).items() if data.get('avg_rating', 0) >= 7 and data.get('count', 0) >= 3]
+    preferred_flavors = [flavor for flavor, data in user_patterns.get('flavor_preferences', {}).items() if data.get('avg_rating', 0) >= 7 and data.get('count', 0) >= 2]
+    
+    preference_summary = f"""
+    User Prefers:
+    - Ingredients (High Rating): {', '.join(preferred_ingredients) if preferred_ingredients else 'None'}
+    - Flavors (High Rating): {', '.join(preferred_flavors) if preferred_flavors else 'None'}
+    """
+    # --- END NEW EXTRACTION ---
 
     prompt = f"""
     You are a nutrition-forward vegetarian meal planner. Generate diverse, non-repetitive meal ideas.
@@ -38,8 +60,10 @@ def generate_gemini_fitness_suggestions(user_id: str, mongo_client, meal_type: s
     - Consider the user's highly-rated items and avoid poorly-rated ones.
     - Keep names approachable for home cooking in India.
 
-    User history (most recent first):
+    User History:
     {recent_history_text}
+    
+    {preference_summary}
 
     Output EXACTLY a JSON array of 5 objects, no prose. Each object must be:
     {{
@@ -50,7 +74,8 @@ def generate_gemini_fitness_suggestions(user_id: str, mongo_client, meal_type: s
     """
 
     try:
-        model = genai.GenerativeModel('gemini-2.5-flash-preview-05-20')
+        # FIX: Updated model name to the current recommended version
+        model = genai.GenerativeModel('gemini-2.5-flash-preview-09-2025')
         response = model.generate_content(prompt)
         if not response or not getattr(response, 'text', None):
             return []
@@ -331,10 +356,16 @@ def get_calorie_based_meal_suggestion(user_id: str, mongo_client, target_calorie
         food_collection = db["food_choices"]
         fitness_meals_collection = db["fitness_meals"]
         
+        # --- Fetch Agent Patterns for Gemini and Scoring ---
+        food_agent = FoodAgent(user_id, mongo_client)
+        user_patterns_data = food_agent.get_user_patterns()
+        user_patterns = user_patterns_data.get('patterns', {})
+        # --- END Fetch ---
+        
         # Get user history and learning
         food_choices_history = list(food_collection.find({"user_id": user_id}).sort("timestamp", -1))
         fitness_meal_history = list(fitness_meals_collection.find({"user_id": user_id}).sort("timestamp", -1).limit(50))
-        user_preferences = analyze_fitness_meal_preferences(fitness_meal_history)
+        user_fitness_preferences = analyze_fitness_meal_preferences(fitness_meal_history)
         
         # Calorie ranges per meal type
         meal_calorie_ranges = {
@@ -345,8 +376,8 @@ def get_calorie_based_meal_suggestion(user_id: str, mongo_client, target_calorie
         }
         min_cals, max_cals = meal_calorie_ranges.get(meal_type.lower(), (target_calories * 0.3, target_calories * 0.4))
         
-        # Ask Gemini for candidates (no hardcoded menus)
-        candidates = generate_gemini_fitness_suggestions(user_id, mongo_client, meal_type, cuisine_preference, min_cals, max_cals, food_choices_history)
+        # Ask Gemini for candidates (Pass user_patterns now)
+        candidates = generate_gemini_fitness_suggestions(user_id, mongo_client, meal_type, cuisine_preference, min_cals, max_cals, food_choices_history, user_patterns)
         
         if not candidates:
             return {
@@ -354,7 +385,7 @@ def get_calorie_based_meal_suggestion(user_id: str, mongo_client, target_calorie
                 "target_range": f"{int(min_cals)}-{int(max_cals)} calories",
                 "suggestions": [],
                 "nutrition_tip": "Prefer whole foods, lean proteins, and complex carbs for sustained energy.",
-                "learning_insight": user_preferences.get('insight', "Your agent is learning your preferences!")
+                "learning_insight": user_fitness_preferences.get('insight', "Your agent is learning your preferences!")
             }
         
         # Filter/score against dislikes and history
@@ -367,7 +398,8 @@ def get_calorie_based_meal_suggestion(user_id: str, mongo_client, target_calorie
         for meal in candidate_meals:
             # Ensure meal_type present for scoring
             meal['meal_type'] = meal_type
-            score = calculate_meal_preference_score(meal, user_preferences, food_choices_history)
+            # --- Pass both preference dictionaries to the scoring function ---
+            score = calculate_meal_preference_score(meal, user_fitness_preferences, user_patterns, food_choices_history)
             scored_meals.append((meal, score))
         scored_meals.sort(key=lambda x: x[1], reverse=True)
         
@@ -403,7 +435,7 @@ def get_calorie_based_meal_suggestion(user_id: str, mongo_client, target_calorie
                 "target_range": f"{int(min_cals)}-{int(max_cals)} calories",
                 "suggestions": [],
                 "nutrition_tip": "Prefer whole foods, lean proteins, and complex carbs for sustained energy.",
-                "learning_insight": user_preferences.get('insight', "Your agent is learning your preferences!")
+                "learning_insight": user_fitness_preferences.get('insight', "Your agent is learning your preferences!")
             }
         
         return {
@@ -411,7 +443,7 @@ def get_calorie_based_meal_suggestion(user_id: str, mongo_client, target_calorie
             "target_range": f"{int(min_cals)}-{int(max_cals)} calories",
             "suggestions": personalized_meals,
             "nutrition_tip": "Focus on whole foods, lean proteins, and complex carbohydrates for sustained energy.",
-            "learning_insight": user_preferences.get('insight', "Your agent is learning your preferences!")
+            "learning_insight": user_fitness_preferences.get('insight', "Your agent is learning your preferences!")
         }
     except Exception as e:
         return {
@@ -575,33 +607,6 @@ def get_all_fitness_meals(meal_type: str, cuisine_preference: str) -> list:
             {"dish": "Dark chocolate with almonds", "estimated_cals": 160, "focus": "Antioxidants, healthy fats"},
             {"dish": "Smoothie with protein powder", "estimated_cals": 200, "focus": "High protein, quick energy"},
             {"dish": "Rice cakes with avocado", "estimated_cals": 170, "focus": "Light, healthy fats"}
-        ],
-        "Indian": [
-            {"dish": "Dal Khichdi with a side of yogurt", "estimated_cals": 350, "focus": "Indian, Protein, Carbs, Light meal"},
-            {"dish": "Paneer Bhurji with whole wheat roti", "estimated_cals": 420, "focus": "Indian, Protein, Low carb"},
-            {"dish": "Palak Paneer Gravy with Jowar Roti", "estimated_cals": 450, "focus": "Indian, Protein, Fiber"},
-            {"dish": "Rajma Masala with Brown Rice", "estimated_cals": 480, "focus": "Indian, Protein, Fiber, Heavy meal"},
-            {"dish": "Moong Dal Cheela with green chutney", "estimated_cals": 300, "focus": "Indian, Protein, Light meal"}
-        ],
-        "South Indian": [
-            {"dish": "Masala Dosa with Sambar", "estimated_cals": 450, "focus": "South Indian, balanced meal"},
-            {"dish": "Idli with Coconut Chutney", "estimated_cals": 250, "focus": "South Indian, light, easy to digest"},
-            {"dish": "Uttapam with Onion and Tomato", "estimated_cals": 300, "focus": "South Indian, Carbs"},
-            {"dish": "Rasam Rice with Aloo Poriyal", "estimated_cals": 400, "focus": "South Indian, Light meal"},
-            {"dish": "Lemon Rice with Sambar", "estimated_cals": 380, "focus": "South Indian, Carbs, Light meal"}
-        ],
-        "Gujarati": [
-            {"dish": "Gujarati Dal with Bajra Rotla", "estimated_cals": 400, "focus": "Gujarati, Fiber, Protein"},
-            {"dish": "Dhokla with spicy green chutney", "estimated_cals": 200, "focus": "Gujarati, light, steamed snack"},
-            {"dish": "Thepla with a side of yogurt", "estimated_cals": 320, "focus": "Gujarati, high fiber, iron"},
-            {"dish": "Handvo with mixed vegetables", "estimated_cals": 450, "focus": "Gujarati, Fermented, Protein"},
-            {"dish": "Khichu with oil and pickle", "estimated_cals": 350, "focus": "Gujarati, Light snack"}
-        ],
-        "Italian": [
-            {"dish": "Veggie and Mushroom Pasta with Tomato Sauce", "estimated_cals": 480, "focus": "Italian, Carbs, Comfort food"},
-            {"dish": "Minestrone Soup with whole grain bread", "estimated_cals": 300, "focus": "Italian, vegetables, light meal"},
-            {"dish": "Margherita Pizza on whole wheat crust", "estimated_cals": 550, "focus": "Italian, Cheat meal"},
-            {"dish": "Spinach and Ricotta Cannelloni", "estimated_cals": 520, "focus": "Italian, Protein, Comfort food"}
         ]
     }
     
@@ -682,7 +687,7 @@ def save_fitness_meal_rating(user_id: str, mongo_client, meal_data: Dict[str, An
         mongo_client: MongoDB client connection
         meal_data: Dictionary containing meal rating data
         
-    Returns:
+        Returns:
         True if successful, False otherwise
     """
     try:
@@ -815,7 +820,7 @@ def save_fitness_goals(user_id: str, mongo_client, goals_data: Dict[str, Any]) -
         mongo_client: MongoDB client connection
         goals_data: Dictionary containing fitness goals
         
-    Returns:
+        Returns:
         True if successful, False otherwise
     """
     try:
@@ -847,7 +852,7 @@ def get_fitness_goals(user_id: str, mongo_client) -> Optional[Dict[str, Any]]:
         user_id: The user's ID
         mongo_client: MongoDB client connection
         
-    Returns:
+        Returns:
         Dictionary with fitness goals or None if not found
     """
     try:
@@ -945,13 +950,14 @@ def get_daily_activity_summary(user_id: str, mongo_client) -> Dict[str, Any]:
             "message": "Unable to fetch today's summary. Check back later!"
         }
 
-def calculate_meal_preference_score(meal: Dict[str, Any], user_preferences: Dict[str, Any], food_choices_history: list) -> float:
+def calculate_meal_preference_score(meal: Dict[str, Any], user_fitness_preferences: Dict[str, Any], user_patterns: Dict, food_choices_history: list) -> float:
     """
     Calculate a preference score for a meal based on user preferences and history.
     
     Args:
         meal: Meal dictionary
-        user_preferences: User's learned preferences
+        user_fitness_preferences: User's learned preferences from fitness ratings (calorie/macro focus)
+        user_patterns: User's learned ingredient/flavor/cooking preferences from general ratings
         food_choices_history: User's general food rating history
         
     Returns:
@@ -969,13 +975,13 @@ def calculate_meal_preference_score(meal: Dict[str, Any], user_preferences: Dict
             else:
                 score -= 3.0
     
-    # Base score from calorie preference
-    if user_preferences.get('preferred_calories') == 'higher':
+    # Base score from calorie preference (using user_fitness_preferences)
+    if user_fitness_preferences.get('preferred_calories') == 'higher':
         if meal['estimated_cals'] > 350:
             score += 2.0
         elif meal['estimated_cals'] > 300:
             score += 1.0
-    elif user_preferences.get('preferred_calories') == 'lower':
+    elif user_fitness_preferences.get('preferred_calories') == 'lower':
         if meal['estimated_cals'] < 300:
             score += 2.0
         elif meal['estimated_cals'] < 350:
@@ -984,24 +990,49 @@ def calculate_meal_preference_score(meal: Dict[str, Any], user_preferences: Dict
         if 280 <= meal['estimated_cals'] <= 420:
             score += 1.5
     
-    # Score based on meal type preference
-    if meal.get('meal_type') in user_preferences.get('preferred_meal_types', []):
+    # Score based on meal type preference (using user_fitness_preferences)
+    if meal.get('meal_type') in user_fitness_preferences.get('preferred_meal_types', []):
         score += 3.0
     
-    # Score based on focus preferences
+    # Score based on focus preferences (using user_patterns)
     focus = meal.get('focus', '').lower()
-    if 'protein' in focus and user_preferences.get('preferred_protein') == 'high':
-        score += 2.0
-    elif 'fiber' in focus and user_preferences.get('preferred_fiber') == 'high':
-        score += 1.5
+    if 'protein' in focus and user_patterns.get('ingredient_preferences', {}):
+        # Check if the user's top-rated ingredients are typically protein sources
+        high_rated_ingredients = [ing for ing, data in user_patterns['ingredient_preferences'].items() if data.get('avg_rating', 0) >= 8 and data.get('count', 0) >= 3]
+        if any(p in i.lower() for p in ['paneer', 'tofu', 'dal', 'rajma', 'chhole'] for i in high_rated_ingredients):
+             score += 4.0
+
+    # --- NEW: Score based on Flavor and Cooking Method Preference ---
     
-    # Score based on regional similarity
+    # 1. Favorite Flavor Boost
+    if user_patterns.get("flavor_preferences"):
+        # Find the highest-rated flavor preference with enough data points (e.g., >= 2)
+        best_flavor_data = max([item for item in user_patterns["flavor_preferences"].items() if item[1]['count'] >= 2],
+                               key=lambda x: x[1]["avg_rating"] if x[1]['count'] >= 2 else -1, default=(None, None))
+        
+        if best_flavor_data[0] and best_flavor_data[1]['avg_rating'] >= 7.5:
+             # If the dish name implies the preferred flavor (e.g., 'Spicy' Tofu)
+             if best_flavor_data[0].lower() in meal.get('dish', '').lower() or best_flavor_data[0].lower() == 'spicy':
+                score += 3.0
+
+    # 2. Favorite Cooking Method Boost
+    if user_patterns.get("cooking_preferences"):
+        # Find the highest-rated cooking method preference with enough data points (e.g., >= 2)
+        best_cooking_data = max([item for item in user_patterns["cooking_preferences"].items() if item[1]['count'] >= 2],
+                               key=lambda x: x[1]["avg_rating"] if x[1]['count'] >= 2 else -1, default=(None, None))
+        
+        if best_cooking_data[0] and best_cooking_data[1]['avg_rating'] >= 7.5:
+             # If the dish name implies the preferred cooking method (e.g., 'Grilled' Tofu)
+             if best_cooking_data[0].lower().split(' ')[0] in meal.get('dish', '').lower(): # Check if first word of method is in dish name
+                score += 2.5
+
+    # --- END NEW SCORING ---
+
+    # Score based on regional similarity (existing logic)
     if "south indian" in focus or "south indian" in meal.get('dish', '').lower():
-        # Check if the user's food history contains a high-rated South Indian dish
         if any("south indian" in item.get('food', '').lower() and item.get('rating', 0) >= 7 for item in food_choices_history):
             score += 5.0
     if "gujarati" in focus or "gujarati" in meal.get('dish', '').lower():
-        # Check if the user's food history contains a high-rated Gujarati dish
         if any("gujarati" in item.get('food', '').lower() and item.get('rating', 0) >= 7 for item in food_choices_history):
             score += 5.0
 
@@ -1025,8 +1056,14 @@ def get_personalized_meal_rotation(user_id: str, mongo_client, meal_type: str, t
     try:
         # Get user preferences
         fitness_meal_history = list(mongo_client["food_agent_db"]["fitness_meals"].find({"user_id": user_id}).sort("timestamp", -1).limit(50))
-        user_preferences = analyze_fitness_meal_preferences(fitness_meal_history)
+        user_fitness_preferences = analyze_fitness_meal_preferences(fitness_meal_history)
         
+        # --- Fetch Agent Patterns for Scoring ---
+        food_agent = FoodAgent(user_id, mongo_client)
+        user_patterns_data = food_agent.get_user_patterns()
+        user_patterns = user_patterns_data.get('patterns', {})
+        # --- END Fetch ---
+
         # Get all available meals
         all_meals = get_all_fitness_meals(meal_type, cuisine_preference)
         
@@ -1069,7 +1106,8 @@ def get_personalized_meal_rotation(user_id: str, mongo_client, meal_type: str, t
         # Score and sort the final list
         scored_final_list = []
         for meal in final_suggestions_list:
-            score = calculate_meal_preference_score(meal, user_preferences, food_choices_history)
+            # --- Pass user_patterns to the scoring function ---
+            score = calculate_meal_preference_score(meal, user_fitness_preferences, user_patterns, food_choices_history)
             scored_final_list.append((meal, score))
         scored_final_list.sort(key=lambda x: x[1], reverse=True)
 

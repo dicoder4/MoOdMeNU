@@ -34,7 +34,12 @@ class FoodAgent:
                 "rating_patterns": {},
                 "time_patterns": {},
                 "cuisine_preferences": defaultdict(lambda: {"total": 0, "avg_rating": 0, "count": 0}),
-                "recent_trends": []
+                "recent_trends": [],
+                # --- NEW PATTERN AGGREGATORS ---
+                "ingredient_preferences": defaultdict(lambda: {"total": 0, "avg_rating": 0, "count": 0}),
+                "flavor_preferences": defaultdict(lambda: {"total": 0, "avg_rating": 0, "count": 0}),
+                "cooking_preferences": defaultdict(lambda: {"total": 0, "avg_rating": 0, "count": 0}),
+                # --- END NEW AGGREGATORS ---
             }
             
             # Analyze category and cuisine preferences
@@ -63,6 +68,34 @@ class FoodAgent:
                     patterns["cuisine_preferences"][cuisine]["count"] += 1
                     patterns["cuisine_preferences"][cuisine]["avg_rating"] = patterns["cuisine_preferences"][cuisine]["total"] / patterns["cuisine_preferences"][cuisine]["count"]
 
+                # --- NEW INGREDIENT/FLAVOR ANALYSIS ---
+                # Analyze key ingredients
+                ingredients = item.get('key_ingredients', [])
+                if isinstance(ingredients, list):
+                    for ingredient in ingredients:
+                        patterns["ingredient_preferences"][ingredient]["total"] += rating
+                        patterns["ingredient_preferences"][ingredient]["count"] += 1
+                        
+                # Analyze flavor profile
+                flavors = item.get('flavor_profile', [])
+                if isinstance(flavors, list):
+                    for flavor in flavors:
+                        patterns["flavor_preferences"][flavor]["total"] += rating
+                        patterns["flavor_preferences"][flavor]["count"] += 1
+                        
+                # Analyze cooking method
+                cooking_method = item.get('cooking_method')
+                if cooking_method:
+                    patterns["cooking_preferences"][cooking_method]["total"] += rating
+                    patterns["cooking_preferences"][cooking_method]["count"] += 1
+                # --- END NEW ANALYSIS ---
+
+            # Calculate averages for new fields (outside the loop, after counts are final)
+            for key in ["ingredient_preferences", "flavor_preferences", "cooking_preferences"]:
+                 for name in patterns[key].keys():
+                     data = patterns[key][name]
+                     if data["count"] > 0:
+                         data["avg_rating"] = data["total"] / data["count"]
             
             # Analyze rating patterns
             high_rated = [item for item in history if item.get('rating', 0) >= 8]
@@ -105,6 +138,26 @@ class FoodAgent:
         
         insights.append(f"Your favorite category is '{best_category[0]}' with an average rating of {best_category[1]['avg_rating']:.1f}/10")
         insights.append(f"You might want to explore more options in '{worst_category[0]}' category")
+
+        # --- NEW INSIGHTS ---
+        # Ingredient insight
+        if patterns["ingredient_preferences"] and any(d['count'] >= 3 for d in patterns["ingredient_preferences"].values()):
+             best_ingredient = max([item for item in patterns["ingredient_preferences"].items() if item[1]['count'] >= 3],
+                                   key=lambda x: x[1]["avg_rating"])
+             insights.append(f"You consistently love meals containing **{best_ingredient[0]}** (avg rating: {best_ingredient[1]['avg_rating']:.1f}/10)")
+
+        # Flavor insight
+        if patterns["flavor_preferences"] and any(d['count'] >= 2 for d in patterns["flavor_preferences"].values()):
+             best_flavor = max([item for item in patterns["flavor_preferences"].items() if item[1]['count'] >= 2],
+                               key=lambda x: x[1]["avg_rating"])
+             insights.append(f"Your favorite flavor profile is **{best_flavor[0]}** (avg rating: {best_flavor[1]['avg_rating']:.1f}/10)")
+        
+        # Cooking insight
+        if patterns["cooking_preferences"] and any(d['count'] >= 2 for d in patterns["cooking_preferences"].values()):
+             best_cooking = max([item for item in patterns["cooking_preferences"].items() if item[1]['count'] >= 2],
+                               key=lambda x: x[1]["avg_rating"])
+             insights.append(f"You generally prefer food that is **{best_cooking[0]}** (avg rating: {best_cooking[1]['avg_rating']:.1f}/10)")
+        # --- END NEW INSIGHTS ---
         
         # Rating insights
         if patterns["rating_patterns"]["high_rated_foods"]:
@@ -170,7 +223,7 @@ class FoodAgent:
                     })
             
             # Period-based suggestions (if applicable)
-            if self.user_id == "Diya":
+            if self.user_id == "Diya": # NOTE: This is hardcoded to Diya as per previous logic, but should ideally be based on the logged-in user being a 'Learner'
                 period_suggestion = self._get_period_based_suggestion()
                 if period_suggestion:
                     suggestions.append(period_suggestion)
@@ -196,7 +249,7 @@ class FoodAgent:
     def _get_period_based_suggestion(self) -> Optional[Dict]:
         """Get period-based proactive suggestions for Diya"""
         try:
-            tracker_data = self.period_collection.find_one({"user_id": "Diya"})
+            tracker_data = self.period_collection.find_one({"user_id": self.user_id})
             if not tracker_data:
                 return None
             
@@ -436,7 +489,8 @@ def process_conversational_input(user_id: str, mongo_client, chat_history: list)
         5.  Do not make up facts or recipes outside of what is reasonable for the context.
         """
         
-        model = genai.GenerativeModel('gemini-2.5-flash-preview-05-20')
+        # FIX: Updated model name to the current recommended version
+        model = genai.GenerativeModel('gemini-2.5-flash-preview-09-2025')
         
         # Use chat history for multi-turn conversation
         chat = model.start_chat(history=[])
