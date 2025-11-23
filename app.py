@@ -4,7 +4,8 @@ import time
 import ast
 import json
 from datetime import datetime, timedelta
-from users import check_login, create_user_page, get_mongo_client, register_user, login_user
+# FIX: Import get_user_details from users.py
+from users import check_login, create_user_page, get_mongo_client, register_user, login_user, get_user_details
 
 # Import agentic intelligence features
 try:
@@ -58,7 +59,8 @@ def get_all_learner_users():
 # ======================================================================================
 
 # User-defined eating occasions/categories
-CATEGORIES = [
+# This is the master list of all possible categories
+MASTER_CATEGORIES = [
     "Daily choices",
     "Protein is calling",
     "Period is killing",
@@ -68,7 +70,42 @@ CATEGORIES = [
     "Favourites"
 ]
 
-# Predefined food items for each category
+# Function to filter categories based on user status (FIX for new users)
+def get_user_categories(user_id):
+    """Dynamically determines the list of categories available for the target user."""
+    
+    # 1. Get user details
+    user_details = get_user_details(user_id)
+    gender = user_details.get('gender', 'unknown') if user_details else 'unknown'
+    
+    # 2. Start with base categories (only Daily Choices and Favourites)
+    categories = ["Daily choices", "Favourites"]
+    
+    # 3. Check user history to unlock mood/fitness categories
+    history = fetch_history_from_db(user_id)
+    if history or user_id == 'Diya': # Keep all for Diya as historical reference user
+        # If user has history, unlock most common mood categories
+        categories.extend([
+            "Protein is calling",
+            "Desserts",
+            "Cheat meals",
+            "Exams",
+        ])
+    
+    # 4. Check gender for specific categories (Gender-based access, but only for female)
+    if gender == 'female' or user_id == 'Diya':
+        categories.append("Period is killing")
+    
+    # 5. Ensure uniqueness and order based on MASTER_CATEGORIES order
+    final_categories = []
+    for cat in MASTER_CATEGORIES:
+        if cat in categories:
+            final_categories.append(cat)
+            
+    return final_categories
+
+
+# Predefined food items for each category (remains the same)
 FOOD_CHOICES = {
     "Daily choices": {
         "Indian": ["Bajra Roti with Dal Palak", "Makai Roti with Chhole Masala", "Jowar Roti with Rajma Masala", "Indian-style Tomato Soup", "Spinach and Garlic Gravy", "Jowar Roti with Baingan Bharta (no chunks)", "Bajra Roti with Mixed Vegetable Gravy"],
@@ -210,6 +247,13 @@ def main_app():
     target_user_id = st.session_state.target_user_id
     logged_in_user = st.session_state.current_user
 
+    # Fetch target user's details for UI logic
+    target_user_details = get_user_details(target_user_id)
+    target_user_gender = target_user_details.get('gender', 'unknown') if target_user_details else 'unknown'
+    
+    # Get dynamic categories for this user
+    USER_CATEGORIES = get_user_categories(target_user_id)
+
     # --- Sidebar ---
     with st.sidebar:
         st.header(f"👤 Logged In: {logged_in_user}")
@@ -220,74 +264,78 @@ def main_app():
 
         st.markdown("---")
         
-        # Period Tracker - Only available for Diya (or the logged in Learner, but Diya is a hardcoded example)
-        # We will allow the current Learner to access this, regardless of the name 'Diya'
-        if is_learner_mode:
-             with st.expander("📅 Period Tracker", expanded=False):
-                st.markdown("Your agent will use this to proactively suggest meals when cravings might begin.")
-                
-                client = get_mongo_client()
-                db = client["food_agent_db"]
-                period_tracker_collection = db["period_tracker"]
-                tracker_data = period_tracker_collection.find_one({"user_id": target_user_id})
+        # Period Tracker - Only available if the target user is Female (or the historical 'Diya' profile)
+        if (target_user_gender == 'female' or target_user_id == 'Diya'):
+            if is_learner_mode:
+                 with st.expander("📅 Period Tracker", expanded=False):
+                    st.markdown("Your agent will use this to proactively suggest meals when cravings might begin.")
+                    
+                    client = get_mongo_client()
+                    db = client["food_agent_db"]
+                    period_tracker_collection = db["period_tracker"]
+                    tracker_data = period_tracker_collection.find_one({"user_id": target_user_id})
 
-                if tracker_data:
-                    last_period_date_value = tracker_data.get('last_period_date')
-                    if isinstance(last_period_date_value, datetime):
-                        last_period_date_value = last_period_date_value.date()
+                    if tracker_data:
+                        last_period_date_value = tracker_data.get('last_period_date')
+                        if isinstance(last_period_date_value, datetime):
+                            last_period_date_value = last_period_date_value.date()
+                        else:
+                            last_period_date_value = datetime.now().date() - timedelta(days=28)
+                        cycle_length_value = tracker_data.get('cycle_length', 28)
                     else:
                         last_period_date_value = datetime.now().date() - timedelta(days=28)
-                    cycle_length_value = tracker_data.get('cycle_length', 28)
-                else:
-                    last_period_date_value = datetime.now().date() - timedelta(days=28)
-                    cycle_length_value = 28
+                        cycle_length_value = 28
 
-                last_period_date = st.date_input("Last Period Start Date", value=last_period_date_value)
-                cycle_length = st.number_input("Average Cycle Length (days)", min_value=1, value=cycle_length_value, key="cycle_length_input")
+                    last_period_date = st.date_input("Last Period Start Date", value=last_period_date_value)
+                    cycle_length = st.number_input("Average Cycle Length (days)", min_value=1, value=cycle_length_value, key="cycle_length_input")
 
-                if st.button("Save Tracker Data", use_container_width=True, key="save_tracker_button"):
-                    data_to_save = {
-                        "user_id": target_user_id,
-                        "last_period_date": datetime.combine(last_period_date, datetime.min.time()),
-                        "cycle_length": cycle_length
-                    }
-                    period_tracker_collection.update_one(
-                        {"user_id": target_user_id},
-                        {"$set": data_to_save},
-                        upsert=True
-                    )
-                    st.success("Period tracker data saved successfully!")
-                    st.rerun()
+                    if st.button("Save Tracker Data", use_container_width=True, key="save_tracker_button"):
+                        data_to_save = {
+                            "user_id": target_user_id,
+                            "last_period_date": datetime.combine(last_period_date, datetime.min.time()),
+                            "cycle_length": cycle_length
+                        }
+                        period_tracker_collection.update_one(
+                            {"user_id": target_user_id},
+                            {"$set": data_to_save},
+                            upsert=True
+                        )
+                        st.success("Period tracker data saved successfully!")
+                        st.rerun()
 
-                today = datetime.now().date()
-                next_period_start = last_period_date + timedelta(days=cycle_length)
-                
-                st.markdown("---")
-                st.markdown("**Your Agent's Predictions:**")
-                
-                predicted_dates = [next_period_start + timedelta(days=i * cycle_length) for i in range(5)]
-                for i, date in enumerate(predicted_dates):
-                    st.markdown(f"**{i+1}.** {date.strftime('%B %d, %Y')}")
+                    today = datetime.now().date()
+                    next_period_start = last_period_date + timedelta(days=cycle_length)
                     
-                st.markdown("---")
-                
-                days_since_last_period = (today - last_period_date).days
-                days_to_next_period = cycle_length - days_since_last_period
+                    st.markdown("---")
+                    st.markdown("**Your Agent's Predictions:**")
+                    
+                    predicted_dates = [next_period_start + timedelta(days=i * cycle_length) for i in range(5)]
+                    for i, date in enumerate(predicted_dates):
+                        st.markdown(f"**{i+1}.** {date.strftime('%B %d, %Y')}")
+                        
+                    st.markdown("---")
+                    
+                    days_since_last_period = (today - last_period_date).days
+                    days_to_next_period = cycle_length - days_since_last_period
 
-                # Updated logic to check if period is upcoming or ongoing
-                if days_to_next_period <= 2 and days_to_next_period > 0:
-                    st.warning(f"Hey {target_user_id}, your agent knows your period is around the corner. We've got you covered.")
-                    if st.button("Get a 'Period is killing' suggestion now!", use_container_width=True, key="proactive_suggestion_button"):
-                        st.session_state.proactive_prediction_trigger = True
-                        st.session_state.prediction_category = "Period is killing"
-                        st.rerun()
-                elif days_since_last_period >= 0 and days_since_last_period <= 5: # Assuming 5-day period
-                    st.info(f"Hey {target_user_id}, we know you're on your period, so we have some personalized suggestions to help with the cravings!")
-                    if st.button("Get a 'Period is killing' suggestion now!", use_container_width=True, key="proactive_suggestion_button"):
-                        st.session_state.proactive_prediction_trigger = True
-                        st.session_state.prediction_category = "Period is killing"
-                        st.rerun()
-        
+                    # Updated logic to check if period is upcoming or ongoing
+                    if days_to_next_period <= 2 and days_to_next_period > 0:
+                        st.warning(f"Hey {target_user_id}, your agent knows your period is around the corner. We've got you covered.")
+                        if st.button("Get a 'Period is killing' suggestion now!", use_container_width=True, key="proactive_suggestion_button"):
+                            st.session_state.proactive_prediction_trigger = True
+                            st.session_state.prediction_category = "Period is killing"
+                            st.rerun()
+                    elif days_since_last_period >= 0 and days_since_last_period <= 5: # Assuming 5-day period
+                        st.info(f"Hey {target_user_id}, we know you're on your period, so we have some personalized suggestions to help with the cravings!")
+                        if st.button("Get a 'Period is killing' suggestion now!", use_container_width=True, key="proactive_suggestion_button"):
+                            st.session_state.proactive_prediction_trigger = True
+                            st.session_state.prediction_category = "Period is killing"
+                            st.rerun()
+            elif target_user_gender == 'female' or target_user_id == 'Diya': # FIX: Added colon to fix SyntaxError
+                 with st.expander("📅 Period Tracker (Read Only)", expanded=False):
+                     st.info(f"The period tracker for {target_user_id} is view-only in Giver mode.")
+
+
         # Fitness Agent - Expandable Container
         if FITNESS_AGENT_AVAILABLE:
             with st.expander("🏃‍♀️ Fitness Agent", expanded=False):
@@ -351,7 +399,7 @@ def main_app():
                 num_days = st.number_input("How many days to plan?", min_value=1, max_value=7, value=3, key="num_days_input_sidebar")
                 meal_plan_category = st.selectbox(
                     "Focus category:",
-                    CATEGORIES[:-1],
+                    [c for c in USER_CATEGORIES if c != 'Favourites'], # Use filtered categories
                     key="meal_plan_category_input_sidebar"
                 )
                 
@@ -395,7 +443,7 @@ def main_app():
                         try:
                             # FIX: Updated model name to the current recommended version
                             model = genai.GenerativeModel('gemini-2.5-flash-preview-09-2025')
-                            response = model.generate_content(plan_prompt)
+                            response = model.generate_content(prompt)
                             
                             if response and response.text:
                                 raw_text = response.text.strip('`').replace('json', '').strip()
@@ -584,7 +632,12 @@ def main_app():
         if 'proactive_prediction_trigger' in st.session_state:
              del st.session_state.proactive_prediction_trigger
         
-        trigger_prediction = True
+        # FIX: Ensure 'Period is Killing' trigger only fires if the category is available for the user
+        if prediction_category == "Period is killing" and "Period is killing" not in USER_CATEGORIES:
+            # If the period trigger fires for a male user, ignore it and do not trigger prediction
+            trigger_prediction = False
+        else:
+            trigger_prediction = True
 
 
     if trigger_prediction:
@@ -997,18 +1050,17 @@ def main_app():
 
         with st.container(border=True):
             if 'selected_category' not in st.session_state:
-                st.session_state.selected_category = CATEGORIES[0]
+                st.session_state.selected_category = USER_CATEGORIES[0] if USER_CATEGORIES else MASTER_CATEGORIES[0]
             if 'chosen_food' not in st.session_state:
                 st.session_state.chosen_food = ""
             if 'auto_fill' not in st.session_state:
                 st.session_state.auto_fill = False
             
-            # FIX: New user will see all categories, not just Daily Choices, for logging.
-            # However, the selector must default to 'Daily choices'
+            # FIX: Use the dynamically filtered USER_CATEGORIES
             selected_category = st.selectbox(
                 "Choose an Eating Occasion",
-                CATEGORIES,
-                index=CATEGORIES.index(st.session_state.selected_category) if st.session_state.selected_category in CATEGORIES else 0,
+                USER_CATEGORIES,
+                index=USER_CATEGORIES.index(st.session_state.selected_category) if st.session_state.selected_category in USER_CATEGORIES else 0,
                 key="log_category",
                 help="Select the category that best describes your current meal."
             )
@@ -1103,12 +1155,30 @@ def main_app():
                 key="cooking_method_select"
             )
             # --- End New Fields ---
+            
+            st.markdown("---")
+            st.subheader("Or, Define a New Eating Occasion")
+            new_category_input = st.text_input(
+                "Enter a New Custom Mood/Category (e.g., 'Pre-Workout Fuel'):",
+                key="new_category_input"
+            )
 
             if st.button("Save Choice", use_container_width=True, key="save_button"):
                 if chosen_food and chosen_food != "-- Select or Enter a Dish --":
+                    
+                    final_category = selected_category
+                    if new_category_input:
+                        final_category = new_category_input
+                        # Dynamically add the new category to the master list (session scope only)
+                        # NOTE: This only adds to the in-memory MASTER_CATEGORIES list for the current session.
+                        # For true persistence across sessions for custom categories, a new database collection would be needed.
+                        if final_category not in MASTER_CATEGORIES:
+                            MASTER_CATEGORIES.append(final_category)
+                        st.session_state.selected_category = final_category
+
                     data_to_save = {
                         "user_id": target_user_id,
-                        "category": selected_category,
+                        "category": final_category,
                         "food": chosen_food,
                         "rating": rating,
                         "comments": comments,
@@ -1120,7 +1190,8 @@ def main_app():
                         # --- END SAVE NEW FIELDS ---
                     }
                     save_to_db(data_to_save)
-                    st.success(f"Saved: '{chosen_food}' with a rating of {rating}/10 for {target_user_id}.")
+                    st.success(f"Saved: '{chosen_food}' with a rating of {rating}/10 for {target_user_id} under category '{final_category}'.")
+                    st.rerun()
                 else:
                     st.warning("Please select or enter a food item.")
         
@@ -1135,7 +1206,7 @@ def main_app():
     with st.container(border=True):
         prediction_category = st.selectbox(
             "Current Eating Occasion for Learner",
-            CATEGORIES[:-1],
+            [c for c in USER_CATEGORIES if c != 'Favourites'], # Use filtered categories for prediction, excluding Favourites
             key="predict_category",
             help="Select the current need, and your agent will suggest something for the Learner."
         )

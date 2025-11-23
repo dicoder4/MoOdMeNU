@@ -38,8 +38,8 @@ def verify_password(password, hashed_password):
 # User Database Operations
 # ======================================================================================
 
-def register_user(username, password):
-    """Registers a new user in the database."""
+def register_user(username, password, gender):
+    """Registers a new user in the database, including gender."""
     client = get_mongo_client()
     db = client["food_agent_db"]
     users_collection = db["users"]
@@ -48,13 +48,14 @@ def register_user(username, password):
     hashed_password = hash_password(password)
     
     try:
-        users_collection.insert_one({"username": username, "password": hashed_password})
+        # Save username, hashed password, and gender
+        users_collection.insert_one({"username": username, "password": hashed_password, "gender": gender})
         return True
     except DuplicateKeyError:
         return False # User already exists
 
 def login_user(username, password):
-    """Authenticates a user against the database."""
+    """Authenticates a user against the database and returns user data."""
     client = get_mongo_client()
     db = client["food_agent_db"]
     users_collection = db["users"]
@@ -63,8 +64,21 @@ def login_user(username, password):
     
     if user_data:
         if verify_password(password, user_data["password"]):
-            return True
-    return False
+            # Return user data including gender (or default if missing)
+            user_data['gender'] = user_data.get('gender', 'unknown')
+            return user_data
+    return None
+
+def get_user_details(username):
+    """Retrieves user details from the database."""
+    client = get_mongo_client()
+    db = client["food_agent_db"]
+    users_collection = db["users"]
+    user_data = users_collection.find_one({"username": username})
+    if user_data:
+        user_data['gender'] = user_data.get('gender', 'unknown')
+        return user_data
+    return None
 
 # ======================================================================================
 # UI for Login and Registration
@@ -75,6 +89,7 @@ def check_login():
     if "is_authenticated" not in st.session_state:
         st.session_state.is_authenticated = False
         st.session_state.current_user = None
+        st.session_state.user_gender = None
     return st.session_state.is_authenticated
 
 def create_user_page():
@@ -92,9 +107,11 @@ def create_user_page():
             submitted = st.form_submit_button("Login")
             
             if submitted:
-                if login_user(login_username, login_password):
+                user_data = login_user(login_username, login_password)
+                if user_data:
                     st.session_state.is_authenticated = True
                     st.session_state.current_user = login_username
+                    st.session_state.user_gender = user_data['gender'] # Store gender upon login
                     st.success("Logged in successfully!")
                     st.rerun()
                 else:
@@ -105,10 +122,11 @@ def create_user_page():
         with st.form("register_form"):
             register_username = st.text_input("New Username", key="register_username")
             register_password = st.text_input("New Password", type="password", key="register_password")
+            register_gender = st.selectbox("Gender", ["female", "male", "other / prefer not to say"], key="register_gender")
             register_submitted = st.form_submit_button("Register")
 
             if register_submitted:
-                if register_user(register_username, register_password):
+                if register_user(register_username, register_password, register_gender):
                     st.success("Registration successful! You can now log in.")
                 else:
                     st.error("Username already exists. Please choose a different one.")
